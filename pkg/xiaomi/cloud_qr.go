@@ -14,6 +14,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/skip2/go-qrcode"
@@ -148,6 +149,7 @@ type qrResult struct {
 	Ssecurity []byte          `json:"ssecurity"`
 	PassToken string          `json:"passToken"`
 	UserID    json.RawMessage `json:"userId"`
+	CUserID   json.RawMessage `json:"cUserId"`
 }
 
 type qrFatalError struct{ msg string }
@@ -216,6 +218,11 @@ func (q *QRLogin) finish(v *qrResult) (*Cloud, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// same fallback as mihome-mac: cUserId from JSON if no cookie
+	if cUserID := string(bytes.Trim(v.CUserID, `"`)); cUserID != "" && cUserID != "null" && strings.Contains(c.cookies, "cUserId=;") {
+		c.cookies = strings.Replace(c.cookies, "cUserId=;", "cUserId="+cUserID+";", 1)
 	}
 
 	c.client.Jar = nil // the session lives in c.cookies from now on

@@ -1,9 +1,11 @@
 package xiaomi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -17,10 +19,15 @@ type fakeCloud struct {
 	sess       xiaomi.Session
 	refreshErr error
 	refreshes  *atomic.Int32
+	requests   *atomic.Int32
+	alwaysAuth bool // auth error even after refresh
 }
 
 func (f *fakeCloud) Request(_, _, _ string, _ map[string]string) ([]byte, error) {
-	if f.sess.ServiceToken == "old" {
+	if f.requests != nil {
+		f.requests.Add(1)
+	}
+	if f.sess.ServiceToken == "old" || f.alwaysAuth {
 		return nil, errors.New("401 Unauthorized")
 	}
 	return []byte("ok"), nil
@@ -41,11 +48,15 @@ func (f *fakeCloud) Session() *xiaomi.Session {
 }
 
 func useFakeClouds(t *testing.T, refreshErr error) *atomic.Int32 {
+	return useFakeCloudsOpts(t, refreshErr, false, nil)
+}
+
+func useFakeCloudsOpts(t *testing.T, refreshErr error, alwaysAuth bool, requests *atomic.Int32) *atomic.Int32 {
 	t.Helper()
 	var refreshes atomic.Int32
 	orig := newCloudFromSession
 	newCloudFromSession = func(sess *xiaomi.Session) cloudAPI {
-		return &fakeCloud{sess: *sess, refreshErr: refreshErr, refreshes: &refreshes}
+		return &fakeCloud{sess: *sess, refreshErr: refreshErr, refreshes: &refreshes, alwaysAuth: alwaysAuth, requests: requests}
 	}
 	t.Cleanup(func() { newCloudFromSession = orig })
 	return &refreshes
@@ -194,4 +205,90 @@ func TestAPIGate(t *testing.T) {
 		}
 	}
 	apiAuthEnabled = false
+}
+
+func callAPI(c cloudAPI) ([]byte, error) { return c.Request("", "", "", nil) }
+
+func TestSessionStoreExpiredNoRetry(t *testing.T) {
+	var requests atomic.Int32
+	refreshes := useFakeCloudsOpts(t, errors.New("xiaomi: passToken expired"), false, &requests)
+
+	s := newSessionStore(filepath.Join(t.TempDir(), "xiaomi_session.json"))
+	s.accounts["1"] = testSession("1", "old")
+
+	for range 5 {
+		if _, err := s.request("1", callAPI); err == nil {
+			t.Fatal("request() succeeded unexpectedly")
+		}
+	}
+	if got := refreshes.Load(); got != 1 {
+		t.Fatalf("refreshes = %d, want 1", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1 (expired account must not call the cloud)", got)
+	}
+
+	// new QR login clears expired
+	if _, err := s.upsert(&fakeCloud{sess: *testSession("1", "a")}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := s.request("1", callAPI); err != nil || string(res) != "ok" {
+		t.Fatalf("request() after re-login = %s, %v", res, err)
+	}
+}
+
+func TestSessionStoreRefreshInterval(t *testing.T) {
+	refreshes := useFakeCloudsOpts(t, nil, true, nil)
+
+	s := newSessionStore(filepath.Join(t.TempDir(), "xiaomi_session.json"))
+	s.accounts["1"] = testSession("1", "a")
+
+	for range 5 {
+		if _, err := s.request("1", callAPI); err == nil {
+			t.Fatal("request() succeeded unexpectedly")
+		}
+	}
+	if got := refreshes.Load(); got != 1 {
+		t.Fatalf("refreshes = %d, want 1 within refreshInterval", got)
+	}
+
+	orig := refreshInterval
+	refreshInterval = 0
+	defer func() { refreshInterval = orig }()
+
+	_, _ = s.request("1", callAPI)
+	if got := refreshes.Load(); got != 2 {
+		t.Fatalf("refreshes = %d, want 2 after interval", got)
+	}
+}
+
+func TestSessionStoreRefreshNetworkError(t *testing.T) {
+	netErr := &url.Error{Op: "Get", URL: "https://account.xiaomi.com", Err: errors.New("dial tcp: timeout")}
+	useFakeClouds(t, netErr)
+
+	s := newSessionStore(filepath.Join(t.TempDir(), "xiaomi_session.json"))
+	s.accounts["1"] = testSession("1", "old")
+
+	if _, err := s.request("1", callAPI); !errors.Is(err, netErr) {
+		t.Fatalf("request() error = %v, want network error", err)
+	}
+	if list := s.list(); list[0].Expired {
+		t.Fatal("network error must not mark the account expired")
+	}
+}
+
+func TestSetQRStatusReplaced(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	setQRStatus(ctx, "pending", "", "")
+	cancel()
+
+	setQRStatus(ctx, "ok", "1", "")
+	if qr.status != "pending" {
+		t.Fatalf("status = %q, replaced login must not change it", qr.status)
+	}
+
+	setQRStatus(context.Background(), "error", "", "boom")
+	if qr.status != "error" || qr.err != "boom" {
+		t.Fatalf("status = %q, err = %q", qr.status, qr.err)
+	}
 }

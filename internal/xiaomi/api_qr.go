@@ -91,8 +91,8 @@ func apiQRStart(w http.ResponseWriter, r *http.Request) {
 
 	login, err := xiaomi.StartQRLogin(ctx, AppXiaomiHome)
 	if err != nil {
-		cancel()
 		setQRStatus(ctx, "error", "", err.Error())
+		cancel()
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -128,10 +128,11 @@ func apiQRStart(w http.ResponseWriter, r *http.Request) {
 }
 
 // setQRStatus ignores updates from a login that was replaced by a newer one
+// (its ctx is cancelled by the next apiQRStart)
 func setQRStatus(ctx context.Context, status, userID, errMsg string) {
 	qr.mu.Lock()
 	defer qr.mu.Unlock()
-	if status != "ok" && ctx.Err() == context.Canceled {
+	if ctx.Err() == context.Canceled {
 		return
 	}
 	qr.status, qr.userID, qr.err = status, userID, errMsg

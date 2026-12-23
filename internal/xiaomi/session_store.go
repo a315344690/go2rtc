@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/pkg/xiaomi"
@@ -31,6 +33,8 @@ type sessionStore struct {
 	clouds   map[string]cloudAPI
 	expired  map[string]bool
 	refresh  map[string]*sync.Mutex
+	// last refresh attempt, limits refresh rate on repeated auth errors
+	lastRefresh map[string]time.Time
 }
 
 type accountInfo struct {
@@ -77,6 +81,8 @@ func newSessionStore(path string) *sessionStore {
 		clouds:   map[string]cloudAPI{},
 		expired:  map[string]bool{},
 		refresh:  map[string]*sync.Mutex{},
+
+		lastRefresh: map[string]time.Time{},
 	}
 }
 
@@ -152,6 +158,7 @@ func (s *sessionStore) upsert(cloud cloudAPI) (string, error) {
 	s.accounts[sess.UserID] = sess
 	s.clouds[sess.UserID] = cloud
 	delete(s.expired, sess.UserID)
+	delete(s.lastRefresh, sess.UserID)
 	return sess.UserID, s.save()
 }
 
@@ -165,6 +172,7 @@ func (s *sessionStore) remove(userID string) error {
 	delete(s.accounts, userID)
 	delete(s.clouds, userID)
 	delete(s.expired, userID)
+	delete(s.lastRefresh, userID)
 	return s.save()
 }
 
@@ -220,8 +228,24 @@ type cloudAPI interface {
 	Session() *xiaomi.Session
 }
 
-// request calls the cloud API and refreshes the session once on auth error
+// refreshInterval is a var for tests
+var refreshInterval = time.Minute
+
+func expiredError(userID string) error {
+	return fmt.Errorf("xiaomi: session expired for %s, re-scan QR code in web UI", userID)
+}
+
+// request calls the cloud API and refreshes the session once on auth error.
+// Expired accounts and repeated auth errors do not hit the login server again.
 func (s *sessionStore) request(userID string, call func(cloudAPI) ([]byte, error)) ([]byte, error) {
+	s.mu.Lock()
+	expired := s.expired[userID]
+	s.mu.Unlock()
+
+	if expired {
+		return nil, expiredError(userID)
+	}
+
 	cloud, err := s.cloud(userID)
 	if err != nil {
 		return nil, err
@@ -239,26 +263,41 @@ func (s *sessionStore) request(userID string, call func(cloudAPI) ([]byte, error
 	s.mu.Lock()
 	current := s.clouds[userID]
 	sess := s.accounts[userID]
+	expired = s.expired[userID]
+	last := s.lastRefresh[userID]
 	s.mu.Unlock()
 
-	if sess == nil {
+	switch {
+	case sess == nil:
 		return nil, errNoSession
+	case expired: // marked by another request while we were waiting
+		return nil, expiredError(userID)
+	case current != nil && current != cloud: // refreshed by another request
+		return call(current)
+	case time.Since(last) < refreshInterval:
+		return nil, err
 	}
 
-	// another request already refreshed the session while we were waiting
-	if current != nil && current != cloud {
-		return call(current)
-	}
+	s.mu.Lock()
+	s.lastRefresh[userID] = time.Now()
+	s.mu.Unlock()
 
 	fresh := newCloudFromSession(sess)
 	if err = fresh.Refresh(); err != nil {
+		// network problem, the session may still be valid
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			log.Warn().Err(err).Str("user", userID).Msg("[xiaomi] session refresh failed, will retry later")
+			return nil, err
+		}
+
 		log.Warn().Err(err).Str("user", userID).Msg("[xiaomi] session refresh failed")
 
 		s.mu.Lock()
 		s.expired[userID] = true
 		s.mu.Unlock()
 
-		return nil, fmt.Errorf("xiaomi: session expired for %s, re-scan QR code in web UI", userID)
+		return nil, expiredError(userID)
 	}
 
 	log.Debug().Str("user", userID).Msg("[xiaomi] session refreshed")

@@ -63,7 +63,9 @@ func qrHandler(t *testing.T, lp func(w http.ResponseWriter, r *http.Request)) ht
 
 		case "sts.api.io.mi.com/sts":
 			http.SetCookie(w, &http.Cookie{Name: "userId", Value: "42"})
-			http.SetCookie(w, &http.Cookie{Name: "cUserId", Value: "c42"})
+			if r.URL.Query().Get("nocuid") == "" {
+				http.SetCookie(w, &http.Cookie{Name: "cUserId", Value: "c42"})
+			}
 			http.SetCookie(w, &http.Cookie{Name: "serviceToken", Value: "st"})
 			_, _ = w.Write([]byte("ok"))
 
@@ -229,5 +231,23 @@ func TestIsAuthError(t *testing.T) {
 		if got := IsAuthError(tt.err); got != tt.want {
 			t.Errorf("IsAuthError(%v) = %v, want %v", tt.err, got, tt.want)
 		}
+	}
+}
+
+func TestQRLoginCUserIDFromJSON(t *testing.T) {
+	withQRTransport(t, qrHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`&&&START&&&{"code":0,"location":"https://sts.api.io.mi.com/sts?nocuid=1","ssecurity":"c2VjcmV0","passToken":"V1:pt","userId":42,"cUserId":"cj42"}`))
+	}))
+
+	login, err := StartQRLogin(context.Background(), "xiaomiio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloud, err := login.Wait(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cloud.Session().CUserID; got != "cj42" {
+		t.Fatalf("CUserID = %q, want %q", got, "cj42")
 	}
 }
