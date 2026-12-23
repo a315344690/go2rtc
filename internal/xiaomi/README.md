@@ -71,3 +71,21 @@ streams:
 ```
 
 These cameras sleep most of the time; the hub wakes them on request, so the first frame can take a few seconds.
+
+## QR login (fork)
+
+This fork replaces username/password login (and its captcha / SMS verification) with QR code login:
+
+1. WebUI > Add > Xiaomi > **scan QR code with Mi Home app**.
+2. Scan with the Mi Home app on your phone and confirm. The QR code is valid for 5 minutes.
+
+The full cloud session is cached in `xiaomi_session.json` (mode 0600) next to `go2rtc.yaml`, so restarts do not log in again. When the cloud rejects the session it is refreshed once with the stored `passToken`; if that fails too, the account is shown as expired and you need to scan again.
+
+```yaml
+xiaomi:
+  session_file: /config/xiaomi_session.json  # optional, default is next to go2rtc.yaml
+```
+
+Tokens stored in `go2rtc.yaml` by the old login are ignored.
+
+The Xiaomi API (`/api/xiaomi`) only accepts requests from localhost, unless `api.username`/`api.password` is configured.
