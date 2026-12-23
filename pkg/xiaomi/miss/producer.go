@@ -15,6 +15,11 @@ import (
 type Producer struct {
 	core.Connection
 	client *Client
+
+	// packets read during probe, starting from the first video keyframe,
+	// replayed in Start so viewers don't have to wait for the next GOP
+	probed  []*Packet
+	audioTS uint32
 }
 
 func Dial(rawURL string) (core.Producer, error) {
@@ -32,7 +37,7 @@ func Dial(rawURL string) (core.Producer, error) {
 		return nil, err
 	}
 
-	medias, err := probe(client, query.Get("audio") != "0")
+	medias, probed, err := probe(client, query.Get("audio") != "0")
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -49,13 +54,15 @@ func Dial(rawURL string) (core.Producer, error) {
 			Transport:  client,
 		},
 		client: client,
+		probed: probed,
 	}, nil
 }
 
-func probe(client *Client, audio bool) ([]*core.Media, error) {
+func probe(client *Client, audio bool) ([]*core.Media, []*Packet, error) {
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
 	var vcodec, acodec *core.Codec
+	var probed []*Packet
 
 	for {
 		pkt, err := client.ReadPacket()
@@ -65,7 +72,7 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 			} else if acodec != nil {
 				err = fmt.Errorf("no video")
 			}
-			return nil, fmt.Errorf("xiaomi: probe: %w", err)
+			return nil, nil, fmt.Errorf("xiaomi: probe: %w", err)
 		}
 
 		switch pkt.CodecID {
@@ -91,6 +98,11 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 			if acodec == nil {
 				acodec = &core.Codec{Name: core.CodecOpus, ClockRate: 48000, Channels: 2}
 			}
+		}
+
+		// keep everything from the first keyframe (VPS/SPS packet) onward
+		if vcodec != nil {
+			probed = append(probed, pkt)
 		}
 
 		if vcodec != nil && (acodec != nil || !audio) {
@@ -122,13 +134,16 @@ func probe(client *Client, audio bool) ([]*core.Media, error) {
 		})
 	}
 
-	return medias, nil
+	return medias, probed, nil
 }
 
 const timestamp40ms = 48000 * 0.040
 
 func (p *Producer) Start() error {
-	var audioTS uint32
+	for _, pkt := range p.probed {
+		p.writePacket(pkt)
+	}
+	p.probed = nil
 
 	for {
 		_ = p.client.SetDeadline(time.Now().Add(10 * time.Second))
@@ -140,58 +155,62 @@ func (p *Producer) Start() error {
 			return err
 		}
 
-		p.Recv += len(pkt.Payload)
+		p.writePacket(pkt)
+	}
+}
 
-		// TODO: rewrite this
-		var name string
-		var pkt2 *core.Packet
+func (p *Producer) writePacket(pkt *Packet) {
+	p.Recv += len(pkt.Payload)
 
-		switch pkt.CodecID {
-		case codecH264, codecH265:
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      TimeToRTP(pkt.Timestamp, 90000),
-				},
-				Payload: annexb.EncodeToAVCC(pkt.Payload),
-			}
-			if pkt.CodecID == codecH264 {
-				name = core.CodecH264
-			} else {
-				name = core.CodecH265
-			}
-		case codecPCMA:
-			name = core.CodecPCMA
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					Marker:         true,
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      audioTS,
-				},
-				Payload: pkt.Payload,
-			}
-			audioTS += uint32(len(pkt.Payload))
-		case codecOPUS:
-			name = core.CodecOpus
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					Marker:         true,
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      audioTS,
-				},
-				Payload: pkt.Payload,
-			}
-			// known cameras sends packets with 40ms long
-			audioTS += timestamp40ms
+	// TODO: rewrite this
+	var name string
+	var pkt2 *core.Packet
+
+	switch pkt.CodecID {
+	case codecH264, codecH265:
+		pkt2 = &core.Packet{
+			Header: rtp.Header{
+				SequenceNumber: uint16(pkt.Sequence),
+				Timestamp:      TimeToRTP(pkt.Timestamp, 90000),
+			},
+			Payload: annexb.EncodeToAVCC(pkt.Payload),
 		}
+		if pkt.CodecID == codecH264 {
+			name = core.CodecH264
+		} else {
+			name = core.CodecH265
+		}
+	case codecPCMA:
+		name = core.CodecPCMA
+		pkt2 = &core.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				Marker:         true,
+				SequenceNumber: uint16(pkt.Sequence),
+				Timestamp:      p.audioTS,
+			},
+			Payload: pkt.Payload,
+		}
+		p.audioTS += uint32(len(pkt.Payload))
+	case codecOPUS:
+		name = core.CodecOpus
+		pkt2 = &core.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				Marker:         true,
+				SequenceNumber: uint16(pkt.Sequence),
+				Timestamp:      p.audioTS,
+			},
+			Payload: pkt.Payload,
+		}
+		// known cameras sends packets with 40ms long
+		p.audioTS += timestamp40ms
+	}
 
-		for _, recv := range p.Receivers {
-			if recv.Codec.Name == name {
-				recv.WriteRTP(pkt2)
-				break
-			}
+	for _, recv := range p.Receivers {
+		if recv.Codec.Name == name {
+			recv.WriteRTP(pkt2)
+			break
 		}
 	}
 }

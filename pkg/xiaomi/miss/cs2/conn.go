@@ -344,6 +344,11 @@ func newUDPConn(host string, port int) (net.Conn, error) {
 		return nil, err
 	}
 
+	// High bitrate streams (4K keyframes) can overflow the default socket buffer.
+	// Kernel drops lead to retransmits and latency spikes because of in-order delivery.
+	// On Linux the value is capped by net.core.rmem_max.
+	_ = conn.SetReadBuffer(4 << 20)
+
 	return &udpConn{UDPConn: conn, addr: addr}, nil
 }
 
