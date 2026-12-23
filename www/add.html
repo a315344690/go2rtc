@@ -474,23 +474,14 @@
 
     <button id="xiaomi">Xiaomi</button>
     <div>
-        <form id="xiaomi-login-form">
-            <input type="text" name="username" placeholder="username" required>
-            <input type="password" name="password" placeholder="password" required>
-            <button type="submit">login</button>
-        </form>
-        <form id="xiaomi-captcha-form">
-            <img id="xiaomi-captcha">
-            <input type="text" name="captcha" placeholder="captcha" required size="10">
-            <button type="submit">send</button>
-        </form>
-        <form id="xiaomi-verify-form">
-            <label id="xiaomi-verify"></label>
-            <input type="text" name="verify" placeholder="verify" required size="10">
-            <button type="submit">send</button>
+        <form id="xiaomi-qr-form">
+            <button type="submit">scan QR code with Mi Home app</button>
+            <label id="xiaomi-qr-status"></label>
+            <img id="xiaomi-qr" style="display: none; width: 240px; height: 240px">
         </form>
         <form id="xiaomi-devices-form">
             <select id="xiaomi-id" name="id" required></select>
+            <button type="button" id="xiaomi-delete">remove</button>
             <select name="region" required>
                 <option value="cn">China</option>
                 <option value="de">Europe</option>
@@ -508,44 +499,66 @@
         async function xiaomiReload(ev) {
             if (ev) ev.target.nextElementSibling.style.display = 'grid';
 
-            document.getElementById('xiaomi-login-form').style.display = 'flex';
-            document.getElementById('xiaomi-captcha-form').style.display = 'none';
-            document.getElementById('xiaomi-verify-form').style.display = 'none';
-
             const r = await fetch(new URL('api/xiaomi', location.href), {'cache': 'no-cache'});
+            if (!r.ok) {
+                document.getElementById('xiaomi-qr-status').innerText = await r.text();
+                return;
+            }
+            /** @type {{id: string, expired: boolean}[]} */
             const data = await r.json();
             const users = document.getElementById('xiaomi-id');
-            users.innerHTML = data.map(item => `<option value="${item}">${item}</option>`).join('');
+            users.replaceChildren(...data.map(item => {
+                const option = document.createElement('option');
+                option.value = item.id;
+                option.textContent = item.expired ? `${item.id} (expired, scan again)` : item.id;
+                return option;
+            }));
         }
 
         document.getElementById('xiaomi').addEventListener('click', xiaomiReload);
 
-        async function xiaomiLogin(ev) {
-            ev.preventDefault();
-            const params = new URLSearchParams(new FormData(ev.target));
-            const r = await fetch(new URL('api/xiaomi', location.href), {method: 'POST', body: params});
-            if (r.status === 401) {
-                /** @type {{captcha: string, verify_email: string, verify_phone: string}} */
-                const data = await r.json();
-                document.getElementById('xiaomi-login-form').style.display = 'none';
-                if (data.captcha) {
-                    document.getElementById('xiaomi-captcha-form').style.display = 'flex';
-                    document.getElementById('xiaomi-captcha').src = 'data:image/jpeg;base64,' + data.captcha;
-                } else {
-                    document.getElementById('xiaomi-verify-form').style.display = 'flex';
-                    document.getElementById('xiaomi-verify').innerText = data.verify_email || data.verify_phone;
-                }
-            } else if (r.ok) {
-                alert('OK');
-                xiaomiReload();
-            } else {
-                alert('ERROR: ' + await r.text());
-            }
-        }
+        let xiaomiQRTimer;
 
-        document.getElementById('xiaomi-login-form').addEventListener('submit', xiaomiLogin);
-        document.getElementById('xiaomi-captcha-form').addEventListener('submit', xiaomiLogin);
-        document.getElementById('xiaomi-verify-form').addEventListener('submit', xiaomiLogin);
+        document.getElementById('xiaomi-qr-form').addEventListener('submit', async ev => {
+            ev.preventDefault();
+            clearInterval(xiaomiQRTimer);
+
+            const img = document.getElementById('xiaomi-qr');
+            const status = document.getElementById('xiaomi-qr-status');
+
+            const r = await fetch(new URL('api/xiaomi', location.href), {method: 'POST'});
+            if (!r.ok) {
+                img.style.display = 'none';
+                status.innerText = 'ERROR: ' + await r.text();
+                return;
+            }
+
+            /** @type {{qr: string, expires_in: number}} */
+            const data = await r.json();
+            img.src = 'data:image/png;base64,' + data.qr;
+            img.style.display = '';
+            status.innerText = 'waiting for scan...';
+
+            xiaomiQRTimer = setInterval(async () => {
+                const r = await fetch(new URL('api/xiaomi?login=status', location.href), {'cache': 'no-cache'});
+                /** @type {{status: string, id: string, error: string}} */
+                const res = await r.json();
+                if (res.status === 'pending') return;
+
+                clearInterval(xiaomiQRTimer);
+                img.style.display = 'none';
+                status.innerText = res.status === 'ok' ? `OK: ${res.id}` : `${res.status}: ${res.error}`;
+                if (res.status === 'ok') xiaomiReload();
+            }, 2000);
+        });
+
+        document.getElementById('xiaomi-delete').addEventListener('click', async () => {
+            const id = document.getElementById('xiaomi-id').value;
+            if (!id || !confirm(`Remove Xiaomi account ${id}?`)) return;
+            const r = await fetch(new URL('api/xiaomi?id=' + encodeURIComponent(id), location.href), {method: 'DELETE'});
+            if (!r.ok) alert('ERROR: ' + await r.text());
+            xiaomiReload();
+        });
 
         document.getElementById('xiaomi-devices-form').addEventListener('submit', async ev => {
             ev.preventDefault();
