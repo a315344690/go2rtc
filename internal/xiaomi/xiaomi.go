@@ -29,6 +29,9 @@ func Init() {
 
 	log = app.GetLogger("xiaomi")
 
+	initSessionStore(v.Cfg) // fork: QR login sessions
+	initAPIGate()           // fork: QR login sessions
+
 	streams.HandleFunc("xiaomi", func(rawURL string) (core.Producer, error) {
 		u, err := url.Parse(rawURL)
 		if err != nil {
@@ -77,11 +80,7 @@ func getCloud(userID string) (*xiaomi.Cloud, error) {
 }
 
 func cloudRequest(userID, region, apiURL, params string) ([]byte, error) {
-	cloud, err := getCloud(userID)
-	if err != nil {
-		return nil, err
-	}
-	return cloud.Request(GetBaseURL(region), apiURL, params, nil)
+	return cloudRequestWithRefresh(userID, region, apiURL, params) // fork: QR login sessions
 }
 
 func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error) {
@@ -219,11 +218,19 @@ func wakeUpCamera(url *url.URL) error {
 }
 
 func apiXiaomi(w http.ResponseWriter, r *http.Request) {
+	if !apiGate(w, r) { // fork: QR login sessions
+		return
+	}
 	switch r.Method {
 	case "GET":
+		if apiQRGet(w, r) { // fork: QR login sessions
+			return
+		}
 		apiDeviceList(w, r)
 	case "POST":
-		apiAuth(w, r)
+		apiQRStart(w, r) // fork: QR login sessions
+	case "DELETE":
+		apiAccountDelete(w, r) // fork: QR login sessions
 	}
 }
 
